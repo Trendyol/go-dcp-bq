@@ -23,7 +23,7 @@ import (
 	"github.com/Trendyol/go-dcp-bq/couchbase"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/Trendyol/go-dcp/models"
-	"github.com/sirupsen/logrus"
+	"github.com/rs/zerolog"
 	"gopkg.in/yaml.v3"
 )
 
@@ -80,7 +80,7 @@ func (c *connector) listener(ctx *models.ListenerContext) {
 func (c *connector) handleUpsert(ctx *models.ListenerContext, e couchbase.Event) {
 	actions, err := c.mapper.TransformEvents([]couchbase.Event{e})
 	if err != nil {
-		logger.Log.Error("Cannot map event, error: %v", err)
+		logger.Log.Error("cannot map event", "error", err)
 		return
 	}
 	for i := range actions {
@@ -94,7 +94,9 @@ func (c *connector) handleUpsert(ctx *models.ListenerContext, e couchbase.Event)
 		return
 	}
 
-	c.bulk.AddActions(ctx, e.EventTime, actions)
+	if err := c.bulk.AddActions(ctx, e.EventTime, actions); err != nil {
+		logger.Log.Error("error while adding actions", "error", err)
+	}
 }
 
 func (c *connector) handleDelete(ctx *models.ListenerContext, e couchbase.Event) {
@@ -104,7 +106,9 @@ func (c *connector) handleDelete(ctx *models.ListenerContext, e couchbase.Event)
 		actions[i].OperationType = _bq.OperationDelete
 		actions[i].EventTime = e.EventTime
 	}
-	c.bulk.AddActions(ctx, e.EventTime, actions)
+	if err := c.bulk.AddActions(ctx, e.EventTime, actions); err != nil {
+		logger.Log.Error("error while adding actions", "error", err)
+	}
 }
 
 type ConnectorBuilder struct {
@@ -158,7 +162,7 @@ func newConnector(cf any, mapper mapper.Service, bqAPIVersion _bq.APIVersion) (C
 
 	dcp, err := dcp.NewDcp(&cfg.Dcp, connector.listener)
 	if err != nil {
-		logger.Log.Error("Dcp error: %v", err)
+		logger.Log.Error("Dcp error", "error", err)
 		return nil, err
 	}
 
@@ -248,10 +252,8 @@ func (c ConnectorBuilder) Build() (Connector, error) {
 	return newConnector(c.config, c.mapper, c.bqAPIVersion)
 }
 
-func (c ConnectorBuilder) SetLogger(logrus *logrus.Logger) ConnectorBuilder {
-	logger.Log = &logger.Loggers{
-		Logrus: logrus,
-	}
+func (c ConnectorBuilder) SetLogger(zero zerolog.Logger) ConnectorBuilder {
+	logger.Set(zero)
 	return c
 }
 
@@ -260,9 +262,9 @@ func printConfiguration(config config.BigQuery) {
 
 	dst := &bytes.Buffer{}
 	if err := json.Compact(dst, configJSON); err != nil {
-		logger.Log.Error("error while print bigquery configuration, err: %v", err)
+		logger.Log.Error("error while print bigquery configuration", "error", err)
 		panic(err)
 	}
 
-	logger.Log.Info("using bigquery config: %v", dst.String())
+	logger.Log.Info("using bigquery config", "config", dst.String())
 }

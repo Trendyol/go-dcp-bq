@@ -87,7 +87,9 @@ func (s *service) transform(doc map[string]any) (*bigquery.Row, error) {
 			continue
 		}
 
-		setNestedValue(result, targetField, value)
+		if err := setNestedValue(result, targetField, value); err != nil {
+			continue
+		}
 	}
 
 	return bigquery.NewRow(result, bigquery.OperationUpsert), nil
