@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,7 +24,6 @@ import (
 	"github.com/Trendyol/go-dcp-bq/couchbase"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/Trendyol/go-dcp/models"
-	"github.com/rs/zerolog"
 	"gopkg.in/yaml.v3"
 )
 
@@ -252,8 +252,8 @@ func (c ConnectorBuilder) Build() (Connector, error) {
 	return newConnector(c.config, c.mapper, c.bqAPIVersion)
 }
 
-func (c ConnectorBuilder) SetLogger(zero zerolog.Logger) ConnectorBuilder {
-	logger.Set(zero)
+func (c ConnectorBuilder) SetLogger(l *slog.Logger) ConnectorBuilder {
+	logger.Set(l)
 	return c
 }
 
