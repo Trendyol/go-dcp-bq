@@ -80,7 +80,9 @@ func (c *client) CreateTemporaryTable(projectId, datasetId, tableName string) (*
 	}
 
 	// Add additional fields to the schema for tracking events
-	schema := append(metadata.Schema,
+	schema := make(bigquery.Schema, 0, len(metadata.Schema)+2)
+	schema = append(schema, metadata.Schema...)
+	schema = append(schema,
 		&bigquery.FieldSchema{
 			Name:     config.EventTime,
 			Type:     bigquery.TimestampFieldType,

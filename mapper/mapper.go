@@ -48,7 +48,7 @@ func (s *service) TransformEvents(events []couchbase.Event) ([]bigquery.Row, err
 func (s *service) processEventValue(event couchbase.Event) ([]bigquery.Row, error) {
 	var singleData map[string]any
 	if err := json.Unmarshal(event.Value, &singleData); err == nil {
-		return s.transformSingleEvent(singleData, event)
+		return s.transformSingleEvent(singleData, event), nil
 	}
 
 	var arrayData []map[string]any
@@ -57,28 +57,21 @@ func (s *service) processEventValue(event couchbase.Event) ([]bigquery.Row, erro
 	}
 
 	results := make([]bigquery.Row, 0, len(arrayData))
-	for i, itemData := range arrayData {
-		itemRows, err := s.transformSingleEvent(itemData, event)
-		if err != nil {
-			return nil, fmt.Errorf("failed to process array item at index %d: %w", i, err)
-		}
-		results = append(results, itemRows...)
+	for _, itemData := range arrayData {
+		results = append(results, s.transformSingleEvent(itemData, event)...)
 	}
 
 	return results, nil
 }
 
 // transformSingleEvent transforms a single data object to BigQuery rows
-func (s *service) transformSingleEvent(data map[string]any, event couchbase.Event) ([]bigquery.Row, error) {
-	transformed, err := s.transform(data)
-	if err != nil {
-		return nil, fmt.Errorf("transform failed: %w", err)
-	}
+func (s *service) transformSingleEvent(data map[string]any, event couchbase.Event) []bigquery.Row {
+	transformed := s.transform(data)
 	transformed.Data[config.CBKey] = string(event.Key)
-	return []bigquery.Row{*transformed}, nil
+	return []bigquery.Row{*transformed}
 }
 
-func (s *service) transform(doc map[string]any) (*bigquery.Row, error) {
+func (s *service) transform(doc map[string]any) *bigquery.Row {
 	result := make(map[string]any)
 
 	for sourcePath, targetField := range s.config.Mappings {
@@ -87,10 +80,12 @@ func (s *service) transform(doc map[string]any) (*bigquery.Row, error) {
 			continue
 		}
 
-		setNestedValue(result, targetField, value)
+		if err := setNestedValue(result, targetField, value); err != nil {
+			continue
+		}
 	}
 
-	return bigquery.NewRow(result, bigquery.OperationUpsert), nil
+	return bigquery.NewRow(result, bigquery.OperationUpsert)
 }
 
 func getNestedValue(doc map[string]any, path string) (any, error) {

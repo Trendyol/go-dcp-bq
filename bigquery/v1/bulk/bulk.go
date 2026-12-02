@@ -152,7 +152,9 @@ func (b *Bulk) startBufferFlushLoop(buf *buffer, flushFunc func()) {
 
 func (b *Bulk) startQueryExecuteLoop() {
 	for range b.queryExecuteTicker.C {
-		b.executeQuery()
+		if err := b.executeQuery(); err != nil {
+			logger.Log.Error("error while executing query", "error", err)
+		}
 	}
 }
 
@@ -198,7 +200,7 @@ func (b *Bulk) flushBuffer() {
 
 	if b.buffer.accumulatedCount >= b.config.QueryExecuteThresholdCount {
 		if err := b.executeQuery(); err != nil {
-			logger.Log.Error("error while executing query, err: %v", err)
+			logger.Log.Error("error while executing query", "error", err)
 			return
 		}
 	}
@@ -237,7 +239,7 @@ func (b *Bulk) processBatchesInParallel(table *bigquery.Table, data []bigquery.V
 
 	if len(data) <= maxBatchSize {
 		if err := b.bigQueryClient.Insert(context.Background(), table, data); err != nil {
-			logger.Log.Error("error while writing to bigquery, err: %v", err)
+			logger.Log.Error("error while writing to bigquery", "error", err)
 		}
 		return
 	}
@@ -260,7 +262,7 @@ func (b *Bulk) processBatchesInParallel(table *bigquery.Table, data []bigquery.V
 				table,
 				chunk,
 			); err != nil {
-				logger.Log.Error("error while writing to bigquery, err: %v", err)
+				logger.Log.Error("error while writing to bigquery", "error", err)
 				return
 			}
 		}(data[i:end])
@@ -292,9 +294,7 @@ func (b *Bulk) executeQuery() error {
 		return err
 	}
 
-	if err := b.recreateTemporaryTable(b.buffer); err != nil {
-		return err
-	}
+	b.recreateTemporaryTable(b.buffer)
 
 	b.buffer.accumulatedCount = 0
 	logger.Log.Info("Executed query")
@@ -323,18 +323,17 @@ func (b *Bulk) getFilteredColumns() ([]string, error) {
 	return filteredColumns, nil
 }
 
-func (b *Bulk) recreateTemporaryTable(buf *buffer) error {
+func (b *Bulk) recreateTemporaryTable(buf *buffer) {
 	id, err := b.bigQueryClient.CreateTemporaryTable(
 		b.targetTable.ProjectId,
 		b.targetTable.DatasetId,
 		b.targetTable.TableName,
 	)
 	if err != nil {
-		logger.Log.Error("error while creating temporary table, err: %v", err)
+		logger.Log.Error("error while creating temporary table", "error", err)
 		panic(err)
 	}
 	buf.SourceTable = *id
-	return nil
 }
 
 func (b *Bulk) PrepareStartRebalancing() {
@@ -366,7 +365,9 @@ func (b *Bulk) Close() error {
 	b.queryExecuteMutex.Lock()
 	defer b.queryExecuteMutex.Unlock()
 	if b.buffer.accumulatedCount > 0 {
-		b.executeQuery()
+		if err := b.executeQuery(); err != nil {
+			logger.Log.Error("error while executing query on close", "error", err)
+		}
 	}
 
 	logger.Log.Info("BigQuery bulk writer closed successfully")
