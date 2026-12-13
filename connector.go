@@ -26,6 +26,7 @@ import (
 	"github.com/Trendyol/go-dcp/logger"
 	md "github.com/Trendyol/go-dcp/metadata"
 	"github.com/Trendyol/go-dcp/models"
+	"github.com/Trendyol/go-dcp/storage"
 	"github.com/prometheus/client_golang/prometheus"
 	"gopkg.in/yaml.v3"
 )
@@ -445,6 +446,7 @@ type connectorOptions struct {
 	bqAPIVersion        _bq.APIVersion
 	sinkResponseHandler bulk.SinkResponseHandler
 	bqClient            client.Client
+	storage             storage.Storage
 	md                  md.Metadata
 	mdFunc              func(client dcpCouchbase.Client) md.Metadata
 	customLogger        *slog.Logger
@@ -515,6 +517,31 @@ func prepareConnectorConfig(cf any, opts connectorOptions) (*config.Connector, i
 	return cfg, byteSizeLimit, nil
 }
 
+type nonClosingStorage struct {
+	storage.Storage
+}
+
+type nonClosingMetricStorage struct {
+	storage.Storage
+	mp storage.MetricProvider
+}
+
+func (n nonClosingMetricStorage) SnapshotMetrics() storage.MetricsSnapshot {
+	return n.mp.SnapshotMetrics()
+}
+
+// wrapCallerOwnedStorage omits storage.Closer so dcp.Close() does not close caller-owned
+// shared storage (e.g. a shared MemoryStorage in multi-pod tests) while preserving metrics.
+func wrapCallerOwnedStorage(st storage.Storage) storage.Storage {
+	if st == nil {
+		return nil
+	}
+	if mp, ok := st.(storage.MetricProvider); ok {
+		return nonClosingMetricStorage{Storage: st, mp: mp}
+	}
+	return nonClosingStorage{Storage: st}
+}
+
 func attachConnectorMetadata(dcpClient dcp.Dcp, opts connectorOptions) error {
 	switch {
 	case opts.md != nil:
@@ -582,9 +609,17 @@ func newConnector(cf any, opts connectorOptions) (Connector, error) {
 		return nil, err
 	}
 
+	connStorage := opts.storage
+	if connStorage != nil {
+		dcp.SetStorage(dcpClient, wrapCallerOwnedStorage(connStorage))
+	} else {
+		connStorage = dcp.GetStorage(dcpClient)
+	}
+
 	bulkProcessor, err := bulk.NewWithOptions(cfg, func() { dcpClient.Commit() }, bulk.Options{
 		Client:              opts.bqClient,
 		SinkResponseHandler: opts.sinkResponseHandler,
+		Storage:             connStorage,
 	})
 	if err != nil {
 		cleanupDcp()
@@ -629,6 +664,7 @@ type ConnectorBuilder struct {
 	bqAPIVersion        _bq.APIVersion
 	sinkResponseHandler bulk.SinkResponseHandler
 	bqClient            client.Client
+	storage             storage.Storage
 	md                  md.Metadata
 	mdFunc              func(client dcpCouchbase.Client) md.Metadata
 	customLogger        *slog.Logger
@@ -674,6 +710,14 @@ func (c ConnectorBuilder) SetBigQueryClient(bqClient client.Client) ConnectorBui
 	return c
 }
 
+// SetStorage overrides the go-dcp internal connector storage used for multi-pod MERGE
+// coordination (useful with storage.NewMemoryStorage() in unit tests). Caller-owned
+// storage is never closed by Connector.Close(). Passing nil uses go-dcp's default storage.
+func (c ConnectorBuilder) SetStorage(st storage.Storage) ConnectorBuilder {
+	c.storage = st
+	return c
+}
+
 func (c ConnectorBuilder) SetMetadata(metadata md.Metadata) ConnectorBuilder {
 	c.md = metadata
 	c.mdFunc = nil
@@ -704,6 +748,7 @@ func (c ConnectorBuilder) Build() (Connector, error) {
 		bqAPIVersion:        c.bqAPIVersion,
 		sinkResponseHandler: c.sinkResponseHandler,
 		bqClient:            c.bqClient,
+		storage:             c.storage,
 		md:                  c.md,
 		mdFunc:              c.mdFunc,
 		customLogger:        c.customLogger,

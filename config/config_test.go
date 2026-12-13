@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 func TestConnector_ApplyDefaults(t *testing.T) {
@@ -214,4 +215,80 @@ func TestRedaction(t *testing.T) {
 	assert.NotContains(t, cfg.BigQuery.String(), "SUPER_SECRET_KEY")
 	assert.Equal(t, slog.KindString, cfg.BigQuery.LogValue().Kind())
 	assert.Equal(t, slog.KindGroup, cfg.LogValue().Kind())
+}
+
+func TestMergeCoordinationDefaultsAndValidation(t *testing.T) {
+	cfg := Connector{
+		BigQuery: BigQuery{
+			ProjectId: "proj",
+			DatasetId: "ds",
+			TableId:   "tbl",
+			Bulk: BulkConfiguration{
+				QueryExecuteTickerDuration: 45 * time.Second,
+			},
+			QueryTimeout: 3 * time.Minute,
+		},
+	}
+	cfg.ApplyDefaults()
+	require.NoError(t, cfg.Validate())
+	assert.Equal(t, 45*time.Second, cfg.BigQuery.Bulk.MergeCoordination.MinInterval)
+	assert.Equal(t, 45*time.Second, cfg.BigQuery.Bulk.MergeCoordination.EffectiveMinInterval())
+	assert.Equal(t, DefaultMergeCoordinationLeaseTTL, cfg.BigQuery.Bulk.MergeCoordination.LeaseTTL)
+	assert.Equal(t, 3*time.Minute, cfg.BigQuery.Bulk.MergeCoordination.LockWaitTimeout)
+	assert.Equal(t, DefaultMergeCoordinationWatchInterval, cfg.BigQuery.Bulk.MergeCoordination.WatchInterval)
+
+	// MinInterval == -1 explicitly disables cluster cooldown while keeping lease serialization.
+	noCooldown := cfg.Clone()
+	noCooldown.BigQuery.Bulk.MergeCoordination.MinInterval = -1
+	noCooldown.ApplyDefaults()
+	require.NoError(t, noCooldown.Validate())
+	assert.Equal(t, time.Duration(0), noCooldown.BigQuery.Bulk.MergeCoordination.EffectiveMinInterval())
+
+	// Explicit YAML fields are preserved across ApplyDefaults and ValidateRuntime.
+	yamlRaw := `
+bucketName: bkt
+hosts: ["cb:8091"]
+bigQuery:
+  projectId: proj
+  datasetId: ds
+  tableId: tbl
+  bulk:
+    queryExecuteTickerDuration: 60s
+    mergeCoordination:
+      minInterval: 10s
+      leaseTTL: 45s
+      lockWaitTimeout: 2m
+      watchInterval: 500ms
+`
+	var parsed Connector
+	require.NoError(t, yaml.Unmarshal([]byte(yamlRaw), &parsed))
+	parsed.ApplyDefaults()
+	require.NoError(t, parsed.Validate())
+	assert.Equal(t, 10*time.Second, parsed.BigQuery.Bulk.MergeCoordination.MinInterval)
+	assert.Equal(t, 45*time.Second, parsed.BigQuery.Bulk.MergeCoordination.LeaseTTL)
+	assert.Equal(t, 2*time.Minute, parsed.BigQuery.Bulk.MergeCoordination.LockWaitTimeout)
+	assert.Equal(t, 500*time.Millisecond, parsed.BigQuery.Bulk.MergeCoordination.WatchInterval)
+
+	// Connector.Clone deep-copies Dcp slices/maps.
+	parsed.Dcp.Metric.Labels = map[string]string{"env": "prod"}
+	cloned := parsed.Clone()
+	cloned.Dcp.Hosts[0] = "mutated:8091"
+	cloned.Dcp.Metric.Labels["env"] = "staging"
+	assert.Equal(t, "cb:8091", parsed.Dcp.Hosts[0])
+	assert.Equal(t, "prod", parsed.Dcp.Metric.Labels["env"])
+
+	bad := []MergeCoordination{
+		{MinInterval: -time.Second},
+		{LeaseTTL: -time.Second},
+		{LeaseTTL: 50 * time.Millisecond},
+		{LeaseTTL: 30 * 24 * time.Hour},
+		{LockWaitTimeout: -time.Second},
+		{WatchInterval: -time.Second},
+	}
+	for i, mc := range bad {
+		c := cfg.Clone()
+		c.BigQuery.Bulk.MergeCoordination = mc
+		require.Error(t, c.Validate(), "bad mergeCoordination case %d should fail Validate", i)
+		require.Error(t, c.BigQuery.ValidateRuntime(), "bad mergeCoordination case %d should fail ValidateRuntime", i)
+	}
 }

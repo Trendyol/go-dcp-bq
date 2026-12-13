@@ -890,3 +890,132 @@ func TestBoundedShutdownOnBlackholedBigQuery(t *testing.T) {
 	t.Logf("bounded shutdown on blackholed BigQuery completed in %s", elapsed)
 	assert.Less(t, elapsed, 22*time.Second, "shutdown should be bounded by the 15s drain timer rather than 60s request timeout")
 }
+
+func TestMultiPodCoordinatedMergeWithDcpStorage(t *testing.T) {
+	flushBucket(t, "live-test")
+	bq := newBQClient(t)
+	cluster := newCouchbaseCluster(t)
+	bucket := cluster.Bucket("live-test")
+	require.NoError(t, bucket.WaitUntilReady(15*time.Second, nil))
+	cbColl := bucket.DefaultCollection()
+
+	tableName := fmt.Sprintf("multipod_coord_%d", time.Now().UnixNano())
+	createBQTable(t, bq, tableName, bigquery.Schema{
+		{Name: config.CBKey, Type: bigquery.StringFieldType},
+		{Name: "seq", Type: bigquery.IntegerFieldType},
+		{Name: "tag", Type: bigquery.StringFieldType},
+	})
+
+	groupName := fmt.Sprintf("grp-multipod-%d", time.Now().UnixNano())
+	metricPort := freePort(t)
+
+	newPodCfg := func(memberNum int, enableAPI bool) config.Connector {
+		cfg := baseConnectorConfig(t, "live-test", tableName, groupName)
+		cfg.Dcp.Dcp.Group.Membership = dcpConfig.DCPGroupMembership{
+			Type:         "static",
+			MemberNumber: memberNum,
+			TotalMembers: 2,
+		}
+		cfg.Dcp.Storage = dcpConfig.Storage{
+			Target:               dcpConfig.StorageTargetAuto,
+			DefaultWatchInterval: 100 * time.Millisecond,
+		}
+		cfg.BigQuery.Bulk.MaxBufferSize = 50
+		cfg.BigQuery.Bulk.BufferFlushTickerDuration = 100 * time.Millisecond
+		cfg.BigQuery.Bulk.QueryExecuteTickerDuration = 300 * time.Millisecond
+		cfg.BigQuery.Bulk.QueryExecuteThresholdCount = 500
+		cfg.BigQuery.Bulk.MergeCoordination = config.MergeCoordination{
+			MinInterval:     250 * time.Millisecond,
+			LeaseTTL:        10 * time.Second,
+			LockWaitTimeout: 10 * time.Second,
+			WatchInterval:   100 * time.Millisecond,
+		}
+		if enableAPI {
+			cfg.Dcp.API.Disabled = false
+			cfg.Dcp.API.Port = metricPort
+		}
+		return cfg
+	}
+
+	conn1, err := dcpbq.NewConnectorBuilder(newPodCfg(1, true)).Build()
+	require.NoError(t, err)
+	conn2, err := dcpbq.NewConnectorBuilder(newPodCfg(2, false)).Build()
+	require.NoError(t, err)
+
+	stop1 := startConnectorAsync(t, conn1)
+	stop2 := startConnectorAsync(t, conn2)
+
+	const totalDocs = 40
+	for i := range totalDocs {
+		_, err := cbColl.Upsert(fmt.Sprintf("mp-%d", i), map[string]any{"seq": i, "tag": "v1"}, nil)
+		require.NoError(t, err)
+	}
+	// Update a subset and delete 5 keys to exercise coordinated upserts + deletes across both pods.
+	for i := range 10 {
+		_, err := cbColl.Upsert(fmt.Sprintf("mp-%d", i), map[string]any{"seq": i + 100, "tag": "v2"}, nil)
+		require.NoError(t, err)
+	}
+	for i := 35; i < totalDocs; i++ {
+		_, err := cbColl.Remove(fmt.Sprintf("mp-%d", i), nil)
+		require.NoError(t, err)
+	}
+
+	expectedCount := int64(totalDocs - 5)
+	require.Eventually(t, func() bool {
+		rows, qErr := queryRows(t, bq, fmt.Sprintf(
+			"SELECT `%s`, `seq`, `tag` FROM `%s`.`%s`.`%s`",
+			config.CBKey, bqProject(), bqDataset(), tableName,
+		))
+		if qErr != nil || int64(len(rows)) != expectedCount {
+			return false
+		}
+		v2Count := 0
+		for _, r := range rows {
+			k, _ := r[config.CBKey].(string)
+			if strings.HasPrefix(k, "_connector:") {
+				t.Errorf("internal go-dcp storage key %q leaked into BigQuery", k)
+				return false
+			}
+			if r["tag"] == "v2" {
+				v2Count++
+			}
+		}
+		return v2Count == 10
+	}, 45*time.Second, 300*time.Millisecond)
+
+	// Both pods must observe the shared MergeState persisted in Couchbase via go-dcp storage Watch.
+	require.Eventually(t, func() bool {
+		st1, ok1 := conn1.GetBulk().LastMergeState()
+		st2, ok2 := conn2.GetBulk().LastMergeState()
+		return ok1 && ok2 && st1.Revision >= 2 && st2.Revision >= 2 &&
+			st1.TableId == tableName && st2.TableId == tableName &&
+			!st1.LastMergeAt.IsZero() && !st2.LastMergeAt.IsZero()
+	}, 15*time.Second, 150*time.Millisecond)
+
+	// Verify /metrics exposes go-dcp v1.4.4 storage metrics alongside BigQuery connector metrics.
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet,
+		fmt.Sprintf("http://127.0.0.1:%d/metrics", metricPort), nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	bodyBytes, err := io.ReadAll(resp.Body)
+	require.NoError(t, resp.Body.Close())
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	body := string(bodyBytes)
+	for _, metricName := range []string{
+		"cbgo_storage_operations_total",
+		"cbgo_storage_operation_duration_seconds_total",
+		"cbgo_storage_active_watchers",
+		"cbgo_bigquery_connector_merge_queries_total",
+	} {
+		assert.Contains(t, body, metricName)
+	}
+	assert.Regexp(t, `cbgo_storage_active_watchers\{[^}]*\}\s+1`, body, "pod 1 must have 1 active merge state watcher")
+	assert.Equal(t, uint64(0), conn1.GetBulk().SnapshotMetrics().MergeQueriesError)
+	assert.Equal(t, uint64(0), conn2.GetBulk().SnapshotMetrics().MergeQueriesError)
+
+	stop1()
+	stop2()
+	assert.Empty(t, listTableNamesWithPrefix(t, bq, tableName+"_tmp_"), "all temporary staging tables must be cleaned up")
+}

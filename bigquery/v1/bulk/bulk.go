@@ -15,6 +15,7 @@ import (
 	"github.com/Trendyol/go-dcp-bq/config"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/Trendyol/go-dcp/models"
+	"github.com/Trendyol/go-dcp/storage"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -33,6 +34,8 @@ var tracer = otel.Tracer(tracerName)
 type Options struct {
 	Client              client.Client
 	SinkResponseHandler SinkResponseHandler
+	Storage             storage.Storage
+	PodID               string
 }
 
 type stagedAck struct {
@@ -98,6 +101,8 @@ type Bulk struct {
 	manualCheckpoint    bool
 
 	// Staging state for merge mode (all guarded by stagingMu).
+	// Lock order across Bulk: mergeMu -> distributed lease -> stagingMu.
+	mergeMu             sync.Mutex
 	stagingMu           sync.Mutex
 	stagingTable        *_bq.Identifier
 	stagedKeys          map[string]struct{}
@@ -112,15 +117,22 @@ type Bulk struct {
 	// Pipeline state for append mode when concurrentRequest > 1.
 	pipeline *bulkPipeline
 
-	// Background merge ticker lifecycle.
-	startOnce sync.Once
-	stopCh    chan struct{}
-	bgWg      sync.WaitGroup
+	// Multi-pod MERGE coordinator backed by go-dcp internal storage (merge mode only).
+	coordinator *mergeCoordinator
 
-	reqCtx    context.Context
-	reqCancel context.CancelFunc
-	commitMu  sync.Mutex
-	closeOnce sync.Once
+	// Background merge ticker lifecycle (guarded by lifecycleMu against Close).
+	lifecycleMu sync.Mutex
+	bgStarted   bool
+	bgClosing   bool
+	stopCh      chan struct{}
+	bgWg        sync.WaitGroup
+
+	reqCtx     context.Context
+	reqCancel  context.CancelFunc
+	loopCtx    context.Context
+	loopCancel context.CancelFunc
+	commitMu   sync.Mutex
+	closeOnce  sync.Once
 
 	metrics       *bulkMetrics
 	pendingCommit atomic.Bool
@@ -180,11 +192,8 @@ func NewWithOptions(cfg *config.Connector, dcpCheckpointCommit func(), opts Opti
 		return nil, err
 	}
 
-	if initHandler, ok := opts.SinkResponseHandler.(SinkResponseHandlerInit); ok {
-		initHandler.OnInit(&SinkResponseHandlerInitContext{Config: cp})
-	}
-
 	reqCtx, reqCancel := context.WithCancel(context.Background())
+	loopCtx, loopCancel := context.WithCancel(reqCtx)
 
 	b := &Bulk{
 		bigQueryClient:      bqClient,
@@ -209,11 +218,29 @@ func NewWithOptions(cfg *config.Connector, dcpCheckpointCommit func(), opts Opti
 		stopCh:              make(chan struct{}),
 		reqCtx:              reqCtx,
 		reqCancel:           reqCancel,
+		loopCtx:             loopCtx,
+		loopCancel:          loopCancel,
 		metrics:             newBulkMetrics(),
 	}
 
 	if writeMode == config.WriteModeAppend && cp.BigQuery.Bulk.ConcurrentRequest > 1 {
 		b.pipeline = newBulkPipeline(cp.BigQuery.Bulk.ConcurrentRequest, cp.BigQuery.Bulk.MaxBufferSize)
+	}
+	if writeMode == config.WriteModeMerge && opts.Storage != nil && !cp.Dcp.Storage.Disabled {
+		coord, coordErr := newMergeCoordinator(opts.Storage, b.targetTable, cp.BigQuery.Bulk.MergeCoordination, opts.PodID)
+		if coordErr != nil {
+			if ownsClient {
+				_ = bqClient.Close()
+			}
+			loopCancel()
+			reqCancel()
+			return nil, coordErr
+		}
+		b.coordinator = coord
+	}
+
+	if initHandler, ok := opts.SinkResponseHandler.(SinkResponseHandlerInit); ok {
+		initHandler.OnInit(&SinkResponseHandlerInitContext{Config: cp})
 	}
 
 	return b, nil
@@ -262,6 +289,14 @@ func (b *Bulk) GetClient() client.Client {
 	return b.bigQueryClient
 }
 
+// LastMergeState returns the latest cluster-wide MergeState observed from go-dcp storage.
+func (b *Bulk) LastMergeState() (MergeState, bool) {
+	if b == nil || b.coordinator == nil {
+		return MergeState{}, false
+	}
+	return b.coordinator.LastState()
+}
+
 // GetMetric returns the legacy latency metrics snapshot in a race-free way.
 func (b *Bulk) GetMetric() *_bq.Metric {
 	if b == nil || b.metrics == nil {
@@ -303,9 +338,7 @@ func (b *Bulk) SnapshotMetrics() _bq.MetricsSnapshot {
 		slotWaits = b.pipeline.slotWaitTotal.Load()
 		keyConflictWaits = b.pipeline.keyConflictWaitTotal.Load()
 	} else if b.writeMode == config.WriteModeMerge {
-		b.stagingMu.Lock()
-		pendingAcks = int64(len(b.stagedAcks))
-		b.stagingMu.Unlock()
+		pendingAcks = b.metrics.pendingAcksCurrent.Load()
 	}
 
 	return _bq.MetricsSnapshot{
@@ -346,15 +379,24 @@ func (b *Bulk) SnapshotMetrics() _bq.MetricsSnapshot {
 	}
 }
 
-// StartBulk starts the periodic MERGE loop when running in merge mode.
+// StartBulk starts the periodic MERGE loop (and merge state watcher when coordinated) in merge mode.
 func (b *Bulk) StartBulk() {
 	if b == nil || b.writeMode != config.WriteModeMerge || b.config.QueryExecuteTickerDuration <= 0 {
 		return
 	}
-	b.startOnce.Do(func() {
-		b.bgWg.Add(1)
-		go b.runQueryExecuteLoop()
-	})
+	b.lifecycleMu.Lock()
+	if b.bgStarted || b.bgClosing || b.IsClosed() {
+		b.lifecycleMu.Unlock()
+		return
+	}
+	b.bgStarted = true
+	b.bgWg.Add(1)
+	b.lifecycleMu.Unlock()
+
+	if b.coordinator != nil {
+		b.coordinator.Start(b.loopCtx)
+	}
+	go b.runQueryExecuteLoop()
 }
 
 func (b *Bulk) runQueryExecuteLoop() {
@@ -362,28 +404,84 @@ func (b *Bulk) runQueryExecuteLoop() {
 
 	// Jitter every scheduled MERGE interval (+/-20% via crypto/rand) so pods started together
 	// in a multi-pod deployment do not fire MERGE queries in lockstep against the target table.
-	timer := time.NewTimer(jitteredBackoff(b.config.QueryExecuteTickerDuration))
+	timer := time.NewTimer(b.nextScheduledMergeDelay())
 	defer timer.Stop()
 
 	for {
 		select {
 		case <-b.stopCh:
 			return
-		case <-b.reqCtx.Done():
+		case <-b.loopCtx.Done():
 			return
 		case <-timer.C:
-			b.stagingMu.Lock()
-			if b.stagedCount > 0 && !b.IsClosed() && !b.canceled.Load() {
-				if err := b.executeMergeLocked(); err != nil && !errors.Is(err, context.Canceled) {
-					logger.Log.Error("error while executing scheduled merge query",
-						"error", config.SanitizeCredentialsInText(err.Error()))
-					b.recordMergeFatal(err)
-				}
-			}
-			b.stagingMu.Unlock()
-			timer.Reset(jitteredBackoff(b.config.QueryExecuteTickerDuration))
+			nextDelay := b.runScheduledMergeTick()
+			timer.Reset(nextDelay)
 		}
 	}
+}
+
+func (b *Bulk) nextScheduledMergeDelay() time.Duration {
+	if b.coordinator != nil {
+		return b.coordinator.nextScheduledDelay(b.config.QueryExecuteTickerDuration)
+	}
+	return jitteredBackoff(b.config.QueryExecuteTickerDuration)
+}
+
+func (b *Bulk) isScheduledLoopInactive() bool {
+	return b.IsClosed() || b.canceled.Load() || b.loopCtx.Err() != nil
+}
+
+func (b *Bulk) acquireScheduledLease() (lease *activeMergeLease, proceed bool, deferDelay time.Duration) {
+	if b.coordinator == nil {
+		return nil, true, 0
+	}
+	b.coordinator.refreshStateIfWatchInactive(b.loopCtx)
+	if rem, lastWasSelf := b.coordinator.cooldownRemaining(); rem > 0 {
+		return nil, false, b.coordinator.nextCooldownDelay(rem, lastWasSelf)
+	}
+	lease, acquired, fallback, delay := b.coordinator.tryAcquireForScheduled(b.loopCtx)
+	if !acquired && !fallback {
+		if delay <= 0 {
+			delay = b.coordinator.nextLockContentionDelay()
+		}
+		return nil, false, delay
+	}
+	if lease != nil && lease.IsLost() {
+		lease.Finish(false, 0, 0)
+		return nil, false, b.coordinator.nextLockContentionDelay()
+	}
+	return lease, true, 0
+}
+
+func (b *Bulk) runScheduledMergeTick() time.Duration {
+	if b.isScheduledLoopInactive() || b.metrics.stagedRowsCurrent.Load() == 0 {
+		return b.nextScheduledMergeDelay()
+	}
+	if !b.mergeMu.TryLock() {
+		return b.nextScheduledMergeDelay()
+	}
+	defer b.mergeMu.Unlock()
+
+	if b.isScheduledLoopInactive() || b.metrics.stagedRowsCurrent.Load() == 0 {
+		return b.nextScheduledMergeDelay()
+	}
+
+	lease, proceed, deferDelay := b.acquireScheduledLease()
+	if !proceed {
+		return deferDelay
+	}
+	if b.isScheduledLoopInactive() {
+		lease.Finish(false, 0, 0)
+		return b.nextScheduledMergeDelay()
+	}
+
+	if err := b.executeMergeWithLease(lease); err != nil && !errors.Is(err, context.Canceled) {
+		logger.Log.Error("error while executing scheduled merge query",
+			"error", config.SanitizeCredentialsInText(err.Error()))
+		b.recordMergeFatal(err)
+	}
+
+	return b.nextScheduledMergeDelay()
 }
 
 func (b *Bulk) recordMergeFatal(err any) {
@@ -392,6 +490,13 @@ func (b *Bulk) recordMergeFatal(err any) {
 		b.mergeFatal = err
 	}
 	b.mergeFatalMu.Unlock()
+}
+
+func (b *Bulk) hasMergeFatal() bool {
+	b.mergeFatalMu.Lock()
+	has := b.mergeFatal != nil
+	b.mergeFatalMu.Unlock()
+	return has
 }
 
 func (b *Bulk) takeMergeFatal() any {
@@ -507,16 +612,16 @@ func (b *Bulk) Drain() {
 		return
 	}
 	if b.writeMode == config.WriteModeMerge {
-		b.stagingMu.Lock()
-		err := b.drainMergeLocked()
-		b.stagingMu.Unlock()
-		if err != nil && !errors.Is(err, context.Canceled) {
+		if err := b.drainMerge(); err != nil && !errors.Is(err, context.Canceled) {
 			b.handleFatalOrStop(err)
 		}
 	}
 }
 
-func (b *Bulk) drainMergeLocked() error {
+func (b *Bulk) drainMerge() error {
+	b.mergeMu.Lock()
+	defer b.mergeMu.Unlock()
+
 	if fatal := b.takeMergeFatal(); fatal != nil {
 		if e, ok := fatal.(error); ok {
 			return e
@@ -526,13 +631,7 @@ func (b *Bulk) drainMergeLocked() error {
 	if b.canceled.Load() || b.reqCtx.Err() != nil {
 		return b.reqCtx.Err()
 	}
-	if b.stagedCount > 0 {
-		return b.executeMergeLocked()
-	}
-	if len(b.stagedAcks) > 0 {
-		b.ackStagedLocked()
-	}
-	return nil
+	return b.executeMandatoryMergeUnderMergeMu()
 }
 
 // TakeFatalErr drains and returns any deferred fatal error recorded during shutdown.
@@ -554,6 +653,13 @@ func (b *Bulk) Close() error {
 	}
 	var closeErr error
 	b.closeOnce.Do(func() {
+		b.lifecycleMu.Lock()
+		b.bgClosing = true
+		b.lifecycleMu.Unlock()
+
+		if b.loopCancel != nil {
+			b.loopCancel()
+		}
 		close(b.stopCh)
 		b.bgWg.Wait()
 
@@ -565,22 +671,32 @@ func (b *Bulk) Close() error {
 		}
 
 		if b.writeMode == config.WriteModeMerge {
-			b.stagingMu.Lock()
-			if !b.canceled.Load() && b.reqCtx.Err() == nil && b.stagedCount > 0 {
-				if err := b.executeMergeLocked(); err != nil && !errors.Is(err, context.Canceled) {
+			b.mergeMu.Lock()
+			if !b.canceled.Load() && b.reqCtx.Err() == nil && !b.hasMergeFatal() {
+				if err := b.executeMandatoryMergeUnderMergeMu(); err != nil && !errors.Is(err, context.Canceled) {
 					logger.Log.Error("error while executing final merge on close",
 						"error", config.SanitizeCredentialsInText(err.Error()))
 					b.recordMergeFatal(err)
 					closeErr = err
 				}
-			} else if !b.canceled.Load() && b.reqCtx.Err() == nil && len(b.stagedAcks) > 0 {
-				b.ackStagedLocked()
 			}
+			var leftover *_bq.Identifier
+			b.stagingMu.Lock()
 			if b.stagingTable != nil {
-				b.cleanupStagingTableLocked(*b.stagingTable)
+				id := *b.stagingTable
+				leftover = &id
 				b.stagingTable = nil
 			}
 			b.stagingMu.Unlock()
+			b.mergeMu.Unlock()
+
+			if leftover != nil {
+				b.cleanupStagingTable(*leftover)
+			}
+		}
+
+		if b.coordinator != nil {
+			b.coordinator.Stop()
 		}
 
 		b.FlushPendingCommit()
@@ -694,6 +810,7 @@ func (b *Bulk) handleEmptyMergeBatchLocked(ackFn, commitFn func()) {
 		return
 	}
 	b.stagedAcks = append(b.stagedAcks, stagedAck{ackFn: ackFn, commitFn: commitFn})
+	b.metrics.pendingAcksCurrent.Store(int64(len(b.stagedAcks)))
 }
 
 func (b *Bulk) stageRowsLocked(coalesced []_bq.Row, byteSize int64) error {
@@ -757,30 +874,35 @@ func (b *Bulk) processBatchMerge(
 	}
 
 	b.stagingMu.Lock()
-	defer b.stagingMu.Unlock()
-
 	if b.isUnavailable() {
+		b.stagingMu.Unlock()
 		return
 	}
 
 	if len(rows) == 0 {
 		b.handleEmptyMergeBatchLocked(ackFn, commitFn)
+		b.stagingMu.Unlock()
 		return
 	}
 
 	started := time.Now()
 	coalesced := b.coalesceRows(rows)
 	if err := b.stageRowsLocked(coalesced, byteSize); err != nil {
+		b.stagingMu.Unlock()
 		b.recordFlushMetrics(started, latestEventTime, len(rows), byteSize, false)
 		b.handleMergeError(err)
 		return
 	}
 
 	b.stagedAcks = append(b.stagedAcks, stagedAck{ackFn: ackFn, commitFn: commitFn})
+	b.metrics.pendingAcksCurrent.Store(int64(len(b.stagedAcks)))
 	b.recordFlushMetrics(started, latestEventTime, len(rows), byteSize, true)
 
-	if b.config.QueryExecuteThresholdCount > 0 && b.stagedCount >= b.config.QueryExecuteThresholdCount {
-		if err := b.executeMergeLocked(); err != nil {
+	needMerge := b.config.QueryExecuteThresholdCount > 0 && b.stagedCount >= b.config.QueryExecuteThresholdCount
+	b.stagingMu.Unlock()
+
+	if needMerge {
+		if err := b.executeMandatoryMerge(); err != nil {
 			b.handleMergeError(err)
 		}
 	}
@@ -1000,64 +1122,118 @@ func (b *Bulk) executeDirectMergeFallbackLocked(stagingTableName string) error {
 	return b.runMergeWithRetry(directSQL, stagingTableName)
 }
 
-func (b *Bulk) executeMergeLocked() error {
+func (b *Bulk) executeMandatoryMerge() error {
+	b.mergeMu.Lock()
+	defer b.mergeMu.Unlock()
+	return b.executeMandatoryMergeUnderMergeMu()
+}
+
+func (b *Bulk) executeMandatoryMergeUnderMergeMu() error {
 	if err := b.reqCtx.Err(); err != nil {
 		return err
 	}
+	b.stagingMu.Lock()
+	hasStaged := b.stagedCount > 0 && b.stagingTable != nil
+	if !hasStaged && len(b.stagedAcks) > 0 {
+		b.ackStagedLocked()
+	}
+	b.stagingMu.Unlock()
+	if !hasStaged {
+		return nil
+	}
+
+	var lease *activeMergeLease
+	if b.coordinator != nil {
+		var proceed bool
+		lease, proceed = b.coordinator.acquireForMandatory(b.reqCtx)
+		if !proceed {
+			return b.reqCtx.Err()
+		}
+	}
+	return b.executeMergeWithLease(lease)
+}
+
+func (b *Bulk) runMergeQueryLocked(stagingTableName string) error {
+	if b.directMergeFallback {
+		return b.executeDirectMergeFallbackLocked(stagingTableName)
+	}
+	sql, err := _bq.BuildMergeQuery(
+		b.targetTable.ProjectId,
+		b.targetTable.DatasetId,
+		b.targetTable.TableName,
+		stagingTableName,
+		b.targetColumns,
+	)
+	if err != nil {
+		return err
+	}
+	mergeErr := b.runMergeWithRetry(sql, stagingTableName)
+	if isSingleTableMergeSourceError(mergeErr) {
+		logger.Log.Info("bigquery endpoint requires single-table MERGE source; switching to staging deduplication + direct MERGE",
+			"target", b.targetTable.ToTableId())
+		b.directMergeFallback = true
+		return b.executeDirectMergeFallbackLocked(stagingTableName)
+	}
+	return mergeErr
+}
+
+// executeMergeWithLease executes the BigQuery MERGE under the universal lock order
+// (mergeMu -> distributed lease -> stagingMu). It releases stagingMu immediately after
+// clearing staging state and acking DCP batches, then finishes the lease and deletes
+// the private staging table outside stagingMu.
+func (b *Bulk) executeMergeWithLease(lease *activeMergeLease) error {
+	defer lease.Finish(false, 0, 0)
+
+	if err := b.reqCtx.Err(); err != nil {
+		return err
+	}
+
+	b.stagingMu.Lock()
 	if b.stagedCount == 0 || b.stagingTable == nil {
 		if len(b.stagedAcks) > 0 {
 			b.ackStagedLocked()
 		}
+		b.stagingMu.Unlock()
 		return nil
 	}
 
+	mergeStart := time.Now()
+	mergedRows := b.stagedCount
 	stagingID := *b.stagingTable
 	stagingTableName := stagingID.ToTableId()
 
-	var mergeErr error
-	if !b.directMergeFallback {
-		sql, err := _bq.BuildMergeQuery(
-			b.targetTable.ProjectId,
-			b.targetTable.DatasetId,
-			b.targetTable.TableName,
-			stagingTableName,
-			b.targetColumns,
-		)
-		if err != nil {
-			return err
-		}
-		mergeErr = b.runMergeWithRetry(sql, stagingTableName)
-		if isSingleTableMergeSourceError(mergeErr) {
-			logger.Log.Info("bigquery endpoint requires single-table MERGE source; switching to staging deduplication + direct MERGE",
-				"target", b.targetTable.ToTableId())
-			b.directMergeFallback = true
-			mergeErr = b.executeDirectMergeFallbackLocked(stagingTableName)
-		}
-	} else {
-		mergeErr = b.executeDirectMergeFallbackLocked(stagingTableName)
-	}
-
+	mergeErr := b.runMergeQueryLocked(stagingTableName)
 	if mergeErr != nil {
 		b.metrics.mergeQueriesError.Add(1)
+		b.stagingMu.Unlock()
 		return mergeErr
 	}
 	b.metrics.mergeQueriesSuccess.Add(1)
 
-	b.cleanupStagingTableLocked(stagingID)
 	b.stagingTable = nil
 	b.stagedCount = 0
 	b.stagingSeq = 0
 	b.stagedHasDuplicates = false
 	clear(b.stagedKeys)
 	b.metrics.stagedRowsCurrent.Store(0)
-
 	b.ackStagedLocked()
+	b.stagingMu.Unlock()
+
+	mergeDur := time.Since(mergeStart)
+	if lease != nil {
+		lease.Finish(true, mergedRows, mergeDur)
+	} else if b.coordinator != nil {
+		b.coordinator.recordMergeCompletion(mergedRows, mergeDur)
+	}
+
+	b.cleanupStagingTable(stagingID)
 	return nil
 }
 
 func (b *Bulk) ackStagedLocked() {
 	acks := b.stagedAcks
 	b.stagedAcks = nil
+	b.metrics.pendingAcksCurrent.Store(0)
 	var lastCommit func()
 	for _, a := range acks {
 		if a.ackFn != nil {
@@ -1072,7 +1248,7 @@ func (b *Bulk) ackStagedLocked() {
 	}
 }
 
-func (b *Bulk) cleanupStagingTableLocked(id _bq.Identifier) {
+func (b *Bulk) cleanupStagingTable(id _bq.Identifier) {
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), defaultCleanupTimeout)
 	defer cancel()
 	if err := b.bigQueryClient.DeleteTable(cleanupCtx, id); err != nil {

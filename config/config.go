@@ -22,30 +22,34 @@ const (
 	WriteModeMerge  = "merge"
 	WriteModeAppend = "append"
 
-	DefaultMaxBatchSize               = 500
-	DefaultMaxBufferSize              = 5_000
-	DefaultByteSizeLimit              = 10 * 1024 * 1024 // 10 MiB
-	DefaultBufferFlushTickerDuration  = 5 * time.Second
-	DefaultQueryExecuteTickerDuration = 30 * time.Second
-	DefaultQueryExecuteThresholdCount = 50_000
-	DefaultConcurrentRequest          = 4
-	DefaultMaxConcurrentInserts       = 20
-	DefaultStagingTableExpiration     = 48 * time.Hour
-	DefaultRequestTimeout             = 30 * time.Second
-	DefaultQueryTimeout               = 5 * time.Minute
-	DefaultMaxRetries                 = 3
-	DefaultMinRetryDelay              = 200 * time.Millisecond
-	DefaultMaxRetryDelay              = 5 * time.Second
-	DefaultDcpPriority                = "high"
+	DefaultMaxBatchSize                   = 500
+	DefaultMaxBufferSize                  = 5_000
+	DefaultByteSizeLimit                  = 10 * 1024 * 1024 // 10 MiB
+	DefaultBufferFlushTickerDuration      = 5 * time.Second
+	DefaultQueryExecuteTickerDuration     = 30 * time.Second
+	DefaultQueryExecuteThresholdCount     = 50_000
+	DefaultConcurrentRequest              = 4
+	DefaultMaxConcurrentInserts           = 20
+	DefaultStagingTableExpiration         = 48 * time.Hour
+	DefaultRequestTimeout                 = 30 * time.Second
+	DefaultQueryTimeout                   = 5 * time.Minute
+	DefaultMaxRetries                     = 3
+	DefaultMinRetryDelay                  = 200 * time.Millisecond
+	DefaultMaxRetryDelay                  = 5 * time.Second
+	DefaultDcpPriority                    = "high"
+	DefaultMergeCoordinationLeaseTTL      = time.Minute
+	DefaultMergeCoordinationWatchInterval = time.Second
+	MinMergeCoordinationLeaseTTL          = 150 * time.Millisecond
 
 	checkpointTypeAuto   = "auto"
 	checkpointTypeManual = "manual"
 
-	maxBatchSizeLimit         = 100_000
-	maxBufferSizeLimit        = 1_000_000
-	maxByteSizeLimit          = 1 << 30 // 1 GiB
-	maxConcurrentRequestLimit = 256
-	maxRetriesLimit           = 100
+	maxBatchSizeLimit            = 100_000
+	maxBufferSizeLimit           = 1_000_000
+	maxByteSizeLimit             = 1 << 30 // 1 GiB
+	maxConcurrentRequestLimit    = 256
+	maxRetriesLimit              = 100
+	maxMergeCoordinationLeaseTTL = 29 * 24 * time.Hour // matches go-dcp storage.LeaseManager limit
 )
 
 var validBQIdentifier = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_-]*$`)
@@ -79,15 +83,26 @@ type BigQuery struct {
 	SkipInvalidRows        bool              `yaml:"skipInvalidRows,omitempty" mapstructure:"skipInvalidRows"`
 }
 
+// MergeCoordination configures multi-pod BigQuery MERGE pacing and serialization backed by
+// go-dcp's internal connector KV storage (reusing existing Couchbase connections).
+type MergeCoordination struct {
+	Disabled        bool          `yaml:"disabled,omitempty" mapstructure:"disabled"`
+	MinInterval     time.Duration `yaml:"minInterval,omitempty" mapstructure:"minInterval"`
+	LeaseTTL        time.Duration `yaml:"leaseTTL,omitempty" mapstructure:"leaseTTL"`
+	LockWaitTimeout time.Duration `yaml:"lockWaitTimeout,omitempty" mapstructure:"lockWaitTimeout"`
+	WatchInterval   time.Duration `yaml:"watchInterval,omitempty" mapstructure:"watchInterval"`
+}
+
 type BulkConfiguration struct {
-	ByteSizeLimit              any           `yaml:"byteSizeLimit,omitempty" mapstructure:"byteSizeLimit"`
-	MaxBatchSize               int           `yaml:"maxBatchSize" mapstructure:"maxBatchSize"`
-	MaxBufferSize              int           `yaml:"maxBufferSize" mapstructure:"maxBufferSize"`
-	ConcurrentRequest          int           `yaml:"concurrentRequest,omitempty" mapstructure:"concurrentRequest"`
-	MaxConcurrentInserts       int           `yaml:"maxConcurrentInserts,omitempty" mapstructure:"maxConcurrentInserts"`
-	BufferFlushTickerDuration  time.Duration `yaml:"bufferFlushTickerDuration" mapstructure:"bufferFlushTickerDuration"`
-	QueryExecuteTickerDuration time.Duration `yaml:"queryExecuteTickerDuration" mapstructure:"queryExecuteTickerDuration"`
-	QueryExecuteThresholdCount int           `yaml:"queryExecuteThresholdCount" mapstructure:"queryExecuteThresholdCount"`
+	ByteSizeLimit              any               `yaml:"byteSizeLimit,omitempty" mapstructure:"byteSizeLimit"`
+	MaxBatchSize               int               `yaml:"maxBatchSize" mapstructure:"maxBatchSize"`
+	MaxBufferSize              int               `yaml:"maxBufferSize" mapstructure:"maxBufferSize"`
+	ConcurrentRequest          int               `yaml:"concurrentRequest,omitempty" mapstructure:"concurrentRequest"`
+	MaxConcurrentInserts       int               `yaml:"maxConcurrentInserts,omitempty" mapstructure:"maxConcurrentInserts"`
+	BufferFlushTickerDuration  time.Duration     `yaml:"bufferFlushTickerDuration" mapstructure:"bufferFlushTickerDuration"`
+	QueryExecuteTickerDuration time.Duration     `yaml:"queryExecuteTickerDuration" mapstructure:"queryExecuteTickerDuration"`
+	QueryExecuteThresholdCount int               `yaml:"queryExecuteThresholdCount" mapstructure:"queryExecuteThresholdCount"`
+	MergeCoordination          MergeCoordination `yaml:"mergeCoordination,omitempty" mapstructure:"mergeCoordination"`
 }
 
 type Connector struct {
@@ -120,12 +135,15 @@ func NormalizeWriteMode(raw string) (string, error) {
 	}
 }
 
-// Clone returns a copy of the configuration so callers' structs are never mutated.
+// Clone returns a deep copy of the configuration so callers' structs are never mutated.
 func (c *Connector) Clone() *Connector {
 	if c == nil {
 		return nil
 	}
 	cp := *c
+	if clonedDcp := c.Dcp.Clone(); clonedDcp != nil {
+		cp.Dcp = *clonedDcp
+	}
 	return &cp
 }
 
@@ -180,6 +198,7 @@ func (b *BigQuery) ApplyDefaults() {
 	if b.Bulk.MaxConcurrentInserts == 0 {
 		b.Bulk.MaxConcurrentInserts = DefaultMaxConcurrentInserts
 	}
+	b.Bulk.MergeCoordination.ApplyDefaults(b.Bulk.QueryExecuteTickerDuration, b.QueryTimeout)
 
 	if b.RetryPolicy.MaxRetries == 0 {
 		b.RetryPolicy.MaxRetries = DefaultMaxRetries
@@ -378,6 +397,55 @@ func (b *BulkConfiguration) Validate() error {
 		if _, err := b.ParseByteSizeLimit(); err != nil {
 			return err
 		}
+	}
+	if err := b.MergeCoordination.Validate(); err != nil {
+		return fmt.Errorf("mergeCoordination validation failed: %w", err)
+	}
+	return nil
+}
+
+// ApplyDefaults fills unset MergeCoordination durations from the parent BigQuery config.
+// Set MinInterval to -1 to explicitly disable cluster cooldown while keeping distributed lease serialization.
+func (m *MergeCoordination) ApplyDefaults(queryExecuteInterval, queryTimeout time.Duration) {
+	if m.MinInterval == 0 {
+		m.MinInterval = queryExecuteInterval
+	}
+	if m.LeaseTTL == 0 {
+		m.LeaseTTL = DefaultMergeCoordinationLeaseTTL
+	}
+	if m.LockWaitTimeout == 0 {
+		m.LockWaitTimeout = queryTimeout
+	}
+	if m.WatchInterval == 0 {
+		m.WatchInterval = DefaultMergeCoordinationWatchInterval
+	}
+}
+
+// EffectiveMinInterval returns the cluster-wide cooldown interval (0 when disabled via -1).
+func (m MergeCoordination) EffectiveMinInterval() time.Duration {
+	if m.MinInterval < 0 {
+		return 0
+	}
+	return m.MinInterval
+}
+
+func (m *MergeCoordination) Validate() error {
+	if m.MinInterval < -1 {
+		return fmt.Errorf("minInterval (%s) must be >= 0 (or -1 to disable cooldown)", m.MinInterval)
+	}
+	if m.LeaseTTL < 0 || (m.LeaseTTL > 0 && m.LeaseTTL < MinMergeCoordinationLeaseTTL) || m.LeaseTTL > maxMergeCoordinationLeaseTTL {
+		return fmt.Errorf(
+			"leaseTTL (%s) must be 0 or between %s and %s",
+			m.LeaseTTL,
+			MinMergeCoordinationLeaseTTL,
+			maxMergeCoordinationLeaseTTL,
+		)
+	}
+	if m.LockWaitTimeout < 0 {
+		return fmt.Errorf("lockWaitTimeout (%s) cannot be negative", m.LockWaitTimeout)
+	}
+	if m.WatchInterval < 0 {
+		return fmt.Errorf("watchInterval (%s) cannot be negative", m.WatchInterval)
 	}
 	return nil
 }

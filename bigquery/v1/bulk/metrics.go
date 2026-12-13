@@ -90,6 +90,7 @@ type bulkMetrics struct {
 	retriedOperationsTotal atomic.Uint64
 	skippedEventsTotal     atomic.Uint64
 	stagedRowsCurrent      atomic.Int64
+	pendingAcksCurrent     atomic.Int64
 	inFlightRequests       atomic.Int64
 	sinkHandlerErrorsTotal atomic.Uint64
 

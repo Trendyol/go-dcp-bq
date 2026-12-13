@@ -6,7 +6,7 @@ replace github.com/Trendyol/go-dcp-bq => ../..
 
 require (
 	cloud.google.com/go/bigquery v1.86.5
-	github.com/Trendyol/go-dcp v1.4.3
+	github.com/Trendyol/go-dcp v1.4.4
 	github.com/Trendyol/go-dcp-bq v0.0.0
 	github.com/couchbase/gocb/v2 v2.11.1
 	github.com/stretchr/testify v1.12.1

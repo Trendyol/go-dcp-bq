@@ -20,6 +20,7 @@ import (
 	dcpCouchbase "github.com/Trendyol/go-dcp/couchbase"
 	md "github.com/Trendyol/go-dcp/metadata"
 	"github.com/Trendyol/go-dcp/models"
+	"github.com/Trendyol/go-dcp/storage"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -379,11 +380,14 @@ func TestConnectorLifecycleAndBuilderOptions(t *testing.T) {
 func TestBuilderImmutability(t *testing.T) {
 	base := NewConnectorBuilder(config.Connector{})
 	col := prometheus.NewCounter(prometheus.CounterOpts{Name: "test_bq_extra"})
+	mem := storage.NewMemoryStorage()
+	defer mem.Close()
 
 	b1 := base.SetMapper(mapper.NewDefaultMapper()).
 		SetBigqueryAPIVersion(_bq.V1).
 		SetSinkResponseHandler(nil).
 		SetBigQueryClient(&fakeBQClient{}).
+		SetStorage(mem).
 		SetMetadata(fakeMetadata{}).
 		SetLogger(slog.Default()).
 		SetMetricCollectors(col)
@@ -393,8 +397,118 @@ func TestBuilderImmutability(t *testing.T) {
 
 	assert.NotNil(t, b1.mapper)
 	assert.Nil(t, b1.batchMapper)
+	assert.Equal(t, mem, b1.storage)
+	assert.Nil(t, b2.storage)
 	assert.Nil(t, b2.mapper)
 	assert.NotNil(t, b2.batchMapper)
 	assert.Len(t, b1.metricCollectors, 1)
 	assert.Empty(t, b2.metricCollectors)
+}
+
+type storageAwareFakeDcp struct {
+	*fakeDcp
+	store storage.Storage
+}
+
+func (f *storageAwareFakeDcp) GetStorage() storage.Storage {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.store
+}
+
+func (f *storageAwareFakeDcp) SetStorage(s storage.Storage) bool {
+	f.mu.Lock()
+	f.store = s
+	f.mu.Unlock()
+	return true
+}
+
+func (f *storageAwareFakeDcp) Close() {
+	f.fakeDcp.Close()
+	f.mu.Lock()
+	st := f.store
+	f.mu.Unlock()
+	if closer, ok := st.(storage.Closer); ok {
+		closer.Close()
+	}
+}
+
+func TestConnectorSetStorageWiresMergeCoordinationAndPreservesCallerOwnership(t *testing.T) {
+	mem := storage.NewMemoryStorage()
+	defer mem.Close()
+
+	cfg := config.Connector{
+		Dcp: dcpConfig.Dcp{BucketName: "test-bucket"},
+		BigQuery: config.BigQuery{
+			ProjectId: "proj",
+			DatasetId: "ds",
+			TableId:   "tbl",
+			WriteMode: config.WriteModeMerge,
+			Bulk: config.BulkConfiguration{
+				QueryExecuteThresholdCount: 1,
+				QueryExecuteTickerDuration: 5 * time.Second,
+			},
+		},
+	}
+
+	var (
+		created *connector
+		fd      *storageAwareFakeDcp
+	)
+	c, err := newConnector(cfg, connectorOptions{
+		bqAPIVersion: _bq.V1,
+		bqClient:     &fakeBQClient{},
+		storage:      mem,
+		newDcpClientFn: func(dcpCfg *dcpConfig.Dcp, _ *config.Connector, _ int, conn *connector, _ connectorOptions) (dcp.Dcp, error) {
+			created = conn
+			fd = &storageAwareFakeDcp{fakeDcp: newFakeDcp(dcpCfg)}
+			return fd, nil
+		},
+	})
+	require.NoError(t, err)
+
+	// Wrapped storage preserves MetricProvider without implementing storage.Closer.
+	_, hasMetrics := fd.GetStorage().(storage.MetricProvider)
+	assert.True(t, hasMetrics)
+	_, isCloser := fd.GetStorage().(storage.Closer)
+	assert.False(t, isCloser, "caller-owned storage must not be closed by dcp.Close()")
+
+	require.NoError(t, created.handleBatch(&models.Batch{
+		Items: []models.BatchItem{
+			{Kind: models.BatchEventMutation, Key: []byte("doc-1"), Value: []byte(`{"name":"alice"}`)},
+		},
+	}))
+
+	st, ok := c.GetBulk().LastMergeState()
+	require.True(t, ok, "expected MergeState recorded in injected MemoryStorage")
+	assert.Equal(t, uint64(1), st.Revision)
+	assert.Equal(t, "tbl", st.TableId)
+	assert.NotEmpty(t, st.LastMergedBy)
+	assert.False(t, st.LastMergeAt.IsZero())
+
+	// Closing Connector must NOT close caller-owned shared MemoryStorage.
+	c.Close()
+	_, err = mem.Set(context.Background(), "still_alive", []byte("ok"))
+	require.NoError(t, err, "caller-owned MemoryStorage must remain open after Connector.Close()")
+
+	// Also verify default dcp.GetStorage fallback path when opts.storage == nil.
+	c2, err := newConnector(cfg, connectorOptions{
+		bqAPIVersion: _bq.V1,
+		bqClient:     &fakeBQClient{},
+		newDcpClientFn: func(dcpCfg *dcpConfig.Dcp, _ *config.Connector, _ int, conn *connector, _ connectorOptions) (dcp.Dcp, error) {
+			created = conn
+			return &storageAwareFakeDcp{fakeDcp: newFakeDcp(dcpCfg), store: wrapCallerOwnedStorage(mem)}, nil
+		},
+	})
+	require.NoError(t, err)
+	defer c2.Close()
+
+	require.NoError(t, created.handleBatch(&models.Batch{
+		Items: []models.BatchItem{
+			{Kind: models.BatchEventMutation, Key: []byte("doc-2"), Value: []byte(`{"name":"bob"}`)},
+		},
+	}))
+	st2, ok2 := c2.GetBulk().LastMergeState()
+	require.True(t, ok2)
+	assert.Equal(t, uint64(2), st2.Revision)
 }
