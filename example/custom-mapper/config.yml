@@ -1,7 +1,7 @@
 hosts:
   - localhost:8091
 username: user
-password: 123456
+password: password
 bucketName: dcp-test
 scopeName: _default
 collectionNames:
@@ -14,17 +14,20 @@ dcp:
 metadata:
   type: couchbase
   config:
-    bucket: dcp-test
+    bucket: checkpoint-bucket-name
     scope: _default
     collection: _default
 bigQuery:
   projectId: dummy-project-id
-  datasetId: dummy-dataset-id
-  tableId: dummy-table-id
+  datasetId: dummy_dataset_id
+  tableId: dummy_table_id
   credentialsFile: dummy_cred.json
+  writeMode: merge
   bulk:
     maxBatchSize: 500
-    maxBufferSize: 25000
-    bufferFlushTickerDuration: 2m
-    queryExecuteTickerDuration: 10m
-    queryExecuteThresholdCount: 250000
+    maxBufferSize: 5000
+    byteSizeLimit: "10mb"
+    bufferFlushTickerDuration: 5s
+    queryExecuteTickerDuration: 30s
+    queryExecuteThresholdCount: 50000
+    concurrentRequest: 4

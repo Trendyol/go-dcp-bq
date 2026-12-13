@@ -1,13 +1,11 @@
+version: 2
+
 project_name: go-dcp-bq
 
 release:
   github:
     name: go-dcp-bq
     owner: Trendyol
-
-before:
-  hooks:
-    - go mod tidy
 
 builds:
   - skip: true
