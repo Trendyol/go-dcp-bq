@@ -1,226 +1,138 @@
-# Go DCP BigQuery [![Go Reference](https://pkg.go.dev/badge/github.com/Trendyol/go-dcp-bq.svg)](https://pkg.go.dev/github.com/Trendyol/go-dcp-bq) [![Go Report Card](https://goreportcard.com/badge/github.com/Trendyol/go-dcp-bq)](https://goreportcard.com/report/github.com/Trendyol/go-dcp-bq) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Trendyol/go-dcp-bq/badge)](https://scorecard.dev/viewer/?uri=github.com/Trendyol/go-dcp-bq)
+# Go DCP BigQuery
 
-**Go DCP BigQuery** streams documents from Couchbase Database Change Protocol (DCP) and writes to
-Google BigQuery table.
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Trendyol/go-dcp-bq/badge)](https://scorecard.dev/viewer/?uri=github.com/Trendyol/go-dcp-bq) [![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/Trendyol/go-dcp-bq/badges/coverage.json)](https://github.com/Trendyol/go-dcp-bq/actions/workflows/build.yml) [![Go Reference](https://pkg.go.dev/badge/github.com/Trendyol/go-dcp-bq.svg)](https://pkg.go.dev/github.com/Trendyol/go-dcp-bq) [![Go Report Card](https://goreportcard.com/badge/github.com/Trendyol/go-dcp-bq)](https://goreportcard.com/report/github.com/Trendyol/go-dcp-bq)
 
-## ⚠️ Important Notice - Beta Version
-
-**This connector is currently in BETA and has important limitations:**
-
-- **❌ NO HORIZONTAL SCALING**: The connector does **NOT** support running multiple instances/pods simultaneously
-- **⚠️ SINGLE INSTANCE ONLY**: You **MUST** run exactly **ONE** instance at a time to prevent:
-  - Data inconsistency
-  - Duplicate writes
-  - Data corruption
+Stream documents from Couchbase DCP to Google BigQuery in near real-time with [go-dcp](https://github.com/Trendyol/go-dcp) (`BatchConsumer`, at-least-once ack-gated checkpoints) and `cloud.google.com/go/bigquery`.
 
 ## Features
 
-* **Automatic data type mapping** from Couchbase JSON to BigQuery schema
-* Custom **mappers** for transforming DCP events to BigQuery rows
-* **Bulk insert** operations for high throughput
-* Handling different DCP events such as **expiration, deletion and mutation**
-* Built on top of [go-dcp](https://github.com/Trendyol/go-dcp) for reliable DCP streaming
-* **Metric collection** for monitoring and observability
-* **Configurable deployment** with YAML-based configuration
+* **Two write modes (`merge` & `append`)**:
+  * `merge` (default): streams rows in parallel into a per-pod temporary staging table with a monotonic `__cb_seq` sequence number (coalescing intra-batch duplicates while allowing hot keys to accumulate across batches without premature merges), coordinates multi-pod merges via `go-dcp` `v1.4.4`'s internal KV storage (watching shared `lastMergeAt` state and serializing target-table `MERGE`s with a renewed distributed lease, reusing existing Couchbase connections), atomically deduplicates via `ROW_NUMBER() OVER (PARTITION BY __cb_key ORDER BY __cb_seq DESC)` and `MERGE`s upserts/deletes into the target table on a `crypto/rand`-jittered timer (`queryExecuteTickerDuration`) or row threshold (`queryExecuteThresholdCount`), cleans up the staging table immediately, and only acknowledges DCP offsets after the `MERGE` commits. (Automatically falls back to in-place staging deduplication + direct `MERGE` on endpoints such as `bigquery-emulator` that require single-table `MERGE` sources.)
+  * `append`: pipelined concurrent streaming inserts (`concurrentRequest: 4`, `maxConcurrentInserts: 20`) directly into the target table with per-`__cb_key` ordering, FIFO offset acknowledgment, and optional `__operation_type` / `__event_time` audit columns.
+* **Flexible document mapping**: `DefaultMapper` (direct field mapping), `mapper.New` (dot-path nested JSON field mapping and JSON array expansion), custom `mapper.Service` via `SetMapper`, or full micro-batch `SetBatchMapper`.
+* **Resilient retries & per-row isolation**: context-aware exponential backoff with `crypto/rand` jitter for transient BigQuery API errors (`429`, `408`, `5xx`, network/timeout, and multi-pod DML `concurrent update` serialization conflicts; ambiguous insert errors gated on `insertId` idempotency), partial `PutMultiError` handling, optional `bulk.SinkResponseHandler` (`OnSuccess`/`OnError`), and 15s bounded graceful shutdown.
+* **Flexible authentication & hardening**: supports Application Default Credentials (ADC), `credentialsFile`, inline `credentialsJson`, `withoutAuthentication` + custom `endpoint` (for emulators or VPC proxies), backtick-escaped identifiers (including hyphenated project IDs), safe YAML `${ENV_VAR}` scalar expansion, and redacted credential/URL logging.
+* **Horizontal scaling & observability**: all `go-dcp` membership strategies (`Couchbase`, `KubernetesHa`, `Kubernetes StatefulSet`, `Static`), OpenTelemetry spans (`bigquery.flush`, `bigquery.insert`, `bigquery.merge`), and 23 BigQuery-sink Prometheus metrics.
 
-## Table of Contents
+## Benchmarks
 
-- [Installation](#installation)
-- [Quick Start](#quick-start)
-- [Examples](#examples)
-  - [Default Mapper](#default-mapper-example)
-  - [Simple Mapper with Field Mappings](#simple-mapper-example)
-  - [Custom Mapper](#custom-mapper-example)
-- [Configuration](#configuration)
-- [Running the Connector](#running-the-connector)
-- [BigQuery Table Schema](#bigquery-table-schema)
-- [Exposed Metrics](#exposed-metrics)
-- [Contributing](#contributing)
-- [License](#license)
+**31,591** `travel-sample` JSON docs (`1,145 B` avg, `34.5 MiB` total, `_default._default`, `DcpModeFinite`, `mapper.New` projecting `type`/`name`/`country`), Couchbase `8.0.4` → `bigquery-emulator` (`writeMode: "append"`, table recreated between runs, Ryzen 9 7945HX 16 vCPU, `Go 1.26.0`, non-`-race`). All rows are 5-run medians.
 
-## Installation
+| Configuration (`conc` / `maxConcurrentInserts` / `buffer` / `batch`) | Time | Throughput | Speedup vs. Sequential |
+|:---|:---:|:---:|:---:|
+| Sequential (`c1` / `ci1` / `500` / `500`) | 7.01s | 4,506 /s | 1.00× |
+| **Default (`c4` / `ci20` / `5000` / `500`)** | **3.91s** | **8,074 /s** | **1.79×** |
+| Tuned (`c8` / `ci20` / `5000` / `1000`) | **2.69s** | **11,753 /s** | **2.61×** |
 
-```bash
-go get github.com/Trendyol/go-dcp-bq
-```
+> Parallel chunk inserts and pipelined streaming batches scale throughput **2.61×** against a single-node SQLite-backed `bigquery-emulator` while preserving strict per-key ordering and ack-after-write durability. (Note: `v0.1.0` did not support custom endpoints or `withoutAuthentication` and could not be benchmarked unmodified against the emulator.)
 
 ## Quick Start
 
-1. Create a BigQuery table with required columns (`__cb_key`)
-2. Set up Google Cloud credentials
-3. Create a configuration file (`config.yml`)
-4. Choose your mapper strategy (default, simple, or custom)
-5. Run your connector
-
-## Examples
-
-### Default Mapper Example
-
-The simplest way to get started. Uses default mapper that writes entire document to BigQuery.
+Create a target BigQuery table containing a `STRING` `__cb_key` column (required for `merge` mode; optional for `append` mode) alongside your mapped columns:
 
 ```go
 package main
 
 import (
 	dcpbq "github.com/Trendyol/go-dcp-bq"
-	"github.com/Trendyol/go-dcp-bq/bigquery"
-	"github.com/Trendyol/go-dcp-bq/mapper"
 )
 
 func main() {
-	connector, err := dcpbq.NewConnectorBuilder("config.yml").
-		SetMapper(mapper.NewDefaultMapper()).
-		SetBigqueryAPIVersion(bigquery.V1).
-		Build()
+	c, err := dcpbq.NewConnectorBuilder("config.yml").Build()
 	if err != nil {
 		panic(err)
 	}
-
-	defer connector.Close()
-	connector.Start()
+	defer c.Close()
+	c.Start()
 }
 ```
 
-### Simple Mapper Example
+Examples: [Default Mapper](example/default-mapper/main.go) · [Simple Field Mapper](example/simple-mapper/main.go) · [Custom Mapper](example/custom-mapper/main.go)
 
-Map specific JSON fields to BigQuery columns with field path mapping.
+**Builder options:** `SetMapper` · `SetBatchMapper` · `SetBigqueryAPIVersion` · `SetSinkResponseHandler` · `SetBigQueryClient` · `SetStorage` · `SetMetadata` / `SetMetadataFunc` · `SetLogger` · `SetMetricCollectors` (plus `connector.GetBulk()`, `connector.GetBigQueryClient()`, and `connector.GetDcpClient()`).
 
-```go
-package main
+> Implement `bulk.SinkResponseHandler` (`OnSuccess`, `OnError`, optional `OnInit`/`Close`) to isolate per-row `bigquery.PutMultiError` failures without aborting valid rows in the same batch (panic inside `OnError` to abort without acking).
 
-import (
-	dcpbq "github.com/Trendyol/go-dcp-bq"
-	"github.com/Trendyol/go-dcp-bq/bigquery"
-	"github.com/Trendyol/go-dcp-bq/mapper"
-)
+## Configuration
 
-func main() {
-	connector, err := dcpbq.NewConnectorBuilder("config.yml").
-		SetMapper(mapper.New(
-			&mapper.Config{
-				Mappings: map[string]string{
-					"user.id":                      "user_id",
-					"user.name":                    "user_name",
-					"user.email":                   "user_email",
-					"user.address.aparment.number": "user_address_aparment_number",
-				},
-			},
-		)).
-		SetBigqueryAPIVersion(bigquery.V1).
-		Build()
-	if err != nil {
-		panic(err)
-	}
+See [go-dcp configuration](https://github.com/Trendyol/go-dcp#configuration) for DCP settings. YAML files support `${ENV_VAR}` scalar expansion. Checkpointing uses `go-dcp`'s default `checkpoint.type: "auto"` (`checkpoint.interval: 60s`) gated on `batch.Ack()`; set `checkpoint.type: "manual"` to commit synchronously after every flushed/merged batch. Unset `dcp.config.priority` defaults to `"high"`.
 
-	defer connector.Close()
-	connector.Start()
-}
+### BigQuery (`bigQuery.*`)
+
+| Key | Type | Default | Description |
+|:---|:---|:---|:---|
+| `projectId` / `datasetId` / `tableId` | string | required | Target Google Cloud project, BigQuery dataset, and table identifiers. |
+| `stagingDatasetId` | string | `datasetId` | Optional dataset for temporary staging tables in `merge` mode. |
+| `stagingTableExpiration` | duration | `48h` | Expiration safety TTL on temporary staging tables (also deleted immediately after `MERGE`). |
+| `writeMode` | string | `merge` | `"merge"` (staging table + atomic `MERGE` upserts/deletes) or `"append"` (direct pipelined streaming inserts). |
+| `credentialsFile` / `credentialsJson` | string | ADC | Optional service account JSON file path or inline JSON (redacted in logs); falls back to ADC when omitted. |
+| `withoutAuthentication` / `endpoint` | bool / string | `false` / `""` | Disable GCP auth and/or override the BigQuery API endpoint (for emulators or proxies). |
+| `location` | string | `""` | Optional BigQuery geographic location for query jobs (e.g. `US`, `EU`). |
+| `disableInsertId` | bool | `false` | Omit BigQuery streaming `insertId` (higher quota; disables retry on ambiguous network/timeout insert errors). |
+| `ignoreUnknownValues` / `skipInvalidRows` | bool | `false` | Forwarded to `bigquery.Inserter` for streaming inserts. |
+| `requestTimeout` / `queryTimeout` | duration | `30s` / `5m` | Per-RPC streaming insert timeout and `MERGE` query job timeout. |
+| `bulk.maxBufferSize` / `bulk.byteSizeLimit` | int / int\|string | `5000` / `10mb` | Max items (`1..1,000,000`) and estimated bytes (up to `1 GiB`) per DCP micro-batch. |
+| `bulk.bufferFlushTickerDuration` | duration | `5s` | Max wait before flushing a partial micro-batch. |
+| `bulk.maxBatchSize` | int | `500` | Max rows per BigQuery `Inserter().Put` RPC chunk (`1..100,000`). |
+| `bulk.maxConcurrentInserts` | int | `20` | Max parallel chunk insert RPCs per batch (`1..256`). |
+| `bulk.concurrentRequest` | int | `4` | Max pipelined batch flushes in flight in `append` mode (`1..256`; `1` = synchronous). |
+| `bulk.queryExecuteTickerDuration` | duration | `30s` | Periodic `MERGE` interval in `merge` mode (jittered `±20%` per pod to avoid multi-pod lockstep). |
+| `bulk.queryExecuteThresholdCount` | int | `50000` | Staged row count threshold triggering an immediate `MERGE` in `merge` mode. |
+| `bulk.mergeCoordination.disabled` | bool | `false` | Disable multi-pod `MERGE` pacing/locking over `go-dcp` internal KV storage (also automatically inactive when `storage.disabled: true` or in `append` mode). |
+| `bulk.mergeCoordination.minInterval` | duration | `queryExecuteTickerDuration` | Minimum cluster-wide interval between scheduled `MERGE`s across pods watching shared `lastMergeAt` state (set `-1` to disable cooldown and keep distributed lease serialization only; threshold, drain, and close merges bypass cooldown while still honoring the lease). |
+| `bulk.mergeCoordination.leaseTTL` | duration | `1m` | Distributed lease TTL guarding concurrent target-table `MERGE`s (renewed automatically every `leaseTTL/3` while a `MERGE` runs; `150ms..29d`). |
+| `bulk.mergeCoordination.lockWaitTimeout` | duration | `queryTimeout` | Maximum time threshold/drain/close merges wait for another pod's active `MERGE` lease before falling back to direct BigQuery `MERGE`. |
+| `bulk.mergeCoordination.watchInterval` | duration | `1s` | KV watch poll interval for shared `lastMergeAt` merge coordination state. |
+| `retryPolicy` | object | `3` / `200ms` / `5s` | `maxRetries` (`-1` disables; max `100`), `minRetryDelay`, and `maxRetryDelay` (exponential backoff with `crypto/rand` jitter). |
+
+> **Multi-pod scaling note:** With `couchbase` / `kubernetesHa` / `kubernetesStatefulSet` membership, pods own disjoint vBuckets and stage into isolated `<tableId>_tmp_<uuid>` tables. In `merge` mode, pods automatically coordinate per `(dcp.group.name, target table)` through `go-dcp`'s zero-extra-connection internal KV storage (`storage.*`): each pod watches shared `lastMergeAt` state (namespaced under `bigquery`, ignored by DCP) to pace scheduled merges across the cluster (`minInterval`) with round-robin fairness, and acquires a renewed distributed lease (`leaseTTL`) before executing `MERGE` so only one pod mutates the target table at a time (avoiding BigQuery `concurrent update` storms). Threshold, rebalance drain, and shutdown merges bypass cooldown and wait on the lease up to `lockWaitTimeout`, degrading gracefully to local BigQuery `MERGE` + DML conflict retry if storage is disabled or unreachable.
+
+## Metrics
+
+All `go-dcp` metrics ([reference](https://github.com/Trendyol/go-dcp#exposed-metrics)) and `prometheus.DefaultGatherer` are exposed automatically on `/metrics` alongside 23 BigQuery-sink metrics (`cbgo_bigquery_connector_*`):
+
+<details>
+<summary>Show all 23 connector metrics</summary>
+
+| Metric | Type | Labels | Description |
+|:---|:---|:---|:---|
+| `cbgo_bigquery_connector_latency_ms_current` | Gauge | — | Latest event-to-completion latency (ms). |
+| `cbgo_bigquery_connector_bulk_request_process_latency_ms_current` | Gauge | — | Latest batch flush duration (ms). |
+| `cbgo_bigquery_connector_bulk_request_size_current` | Gauge | — | Rows in the latest batch flushed to BigQuery. |
+| `cbgo_bigquery_connector_bulk_request_byte_size_current` | Gauge | — | Estimated payload bytes in the latest batch. |
+| `cbgo_bigquery_connector_batch_flushes_total` | Counter | `status` | Completed batch flushes (`success`, `error`). |
+| `cbgo_bigquery_connector_batch_duration_seconds` | Histogram | — | Batch flush duration (s). |
+| `cbgo_bigquery_connector_batch_size` | Histogram | — | Batch row count distribution. |
+| `cbgo_bigquery_connector_batch_bytes` | Histogram | — | Estimated batch payload size distribution (bytes). |
+| `cbgo_bigquery_connector_rows_inserted_total` | Counter | `status` | Rows streamed to BigQuery (`success`, `error`). |
+| `cbgo_bigquery_connector_insert_duration_seconds` | Histogram | — | Individual BigQuery streaming Insert RPC duration (s). |
+| `cbgo_bigquery_connector_merge_queries_total` | Counter | `status` | Staging-to-target `MERGE` queries executed (`success`, `error`). |
+| `cbgo_bigquery_connector_merge_duration_seconds` | Histogram | — | `MERGE` query execution duration (s). |
+| `cbgo_bigquery_connector_retried_operations_total` | Counter | — | Transient BigQuery insert and merge retries. |
+| `cbgo_bigquery_connector_errors_total` | Counter | `class` | Errors by class (`rate_limit`, `timeout`, `unavailable`, `conflict`, `invalid`, `auth`, `other`). |
+| `cbgo_bigquery_connector_mapper_duration_seconds` | Histogram | — | Micro-batch mapper execution duration (s). |
+| `cbgo_bigquery_connector_skipped_events_total` | Counter | — | DCP events mapped to zero BigQuery rows. |
+| `cbgo_bigquery_connector_staged_rows_current` | Gauge | — | Current rows staged in the temporary table awaiting `MERGE`. |
+| `cbgo_bigquery_connector_in_flight_batches` | Gauge | — | Current pipelined `append` batches in flight. |
+| `cbgo_bigquery_connector_in_flight_requests` | Gauge | — | Current concurrent BigQuery RPCs in flight. |
+| `cbgo_bigquery_connector_pending_acks` | Gauge | — | Current FIFO DCP ack queue depth. |
+| `cbgo_bigquery_connector_slot_waits_total` | Counter | — | Pipeline waits for a free batch slot or pending ack capacity. |
+| `cbgo_bigquery_connector_key_conflict_waits_total` | Counter | — | Pipeline waits on an in-flight key conflict. |
+| `cbgo_bigquery_connector_sink_handler_errors_total` | Counter | — | Row errors routed to `SinkResponseHandler.OnError`. |
+
+</details>
+
+## Development
+
+```bash
+make test              # Unit tests with -race
+make lint              # golangci-lint v2.15.0 (root + test/integration)
+make build-examples    # Build all 3 example modules
+make compose           # Start Couchbase 8.0.4 + BigQuery Emulator
+make test-integration  # Live E2E tests with -race
+make compose-down      # Stop and remove containers/volumes
 ```
 
-### Custom Mapper Example
+## Contributing · Security · License
 
-Full control over event transformation with custom logic.
-
-```go
-package main
-
-import (
-	"encoding/json"
-	"fmt"
-
-	dcpbq "github.com/Trendyol/go-dcp-bq"
-	"github.com/Trendyol/go-dcp-bq/bigquery"
-	"github.com/Trendyol/go-dcp-bq/couchbase"
-	"github.com/Trendyol/go-dcp-bq/mapper"
-)
-
-func main() {
-	connector, err := dcpbq.NewConnectorBuilder("config.yml").
-		SetMapper(NewHashKeyUnwrapMapper()).
-		SetBigqueryAPIVersion(bigquery.V1).
-		Build()
-	if err != nil {
-		panic(err)
-	}
-
-	defer connector.Close()
-	connector.Start()
-}
-
-type hashKeyUnwrapMapper struct{}
-
-func NewHashKeyUnwrapMapper() mapper.Service {
-	return &hashKeyUnwrapMapper{}
-}
-
-func (m *hashKeyUnwrapMapper) TransformEvents(events []couchbase.Event) ([]bigquery.Row, error) {
-	results := make([]bigquery.Row, 0, len(events))
-
-	for _, event := range events {
-		rows, err := m.processEventValue(event)
-		if err != nil {
-			return nil, fmt.Errorf("failed processing event %s: %w", string(event.Key), err)
-		}
-		results = append(results, rows...)
-	}
-
-	return results, nil
-}
-
-func (m *hashKeyUnwrapMapper) processEventValue(event couchbase.Event) ([]bigquery.Row, error) {
-	var root map[string]any
-	if err := json.Unmarshal(event.Value, &root); err != nil {
-		return nil, fmt.Errorf("invalid JSON: %w", err)
-	}
-
-	if len(root) == 0 {
-		return nil, fmt.Errorf("empty JSON document")
-	}
-
-	rootKeys := make([]string, 0, len(root))
-	for k := range root {
-		rootKeys = append(rootKeys, k)
-	}
-
-	payloadBytes, err := json.Marshal(root)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal payload: %w", err)
-	}
-
-	row := bigquery.NewRow(
-		map[string]any{
-			"__cb_key":  string(event.Key),
-			"root_keys": rootKeys,
-			"payload":   string(payloadBytes),
-		},
-		bigquery.OperationUpsert,
-	)
-
-	row.EventTime = event.EventTime
-
-	return []bigquery.Row{*row}, nil
-}
-```
-
-### BigQuery Specific Configuration
-
-| Variable                                    | Type          | Required | Default | Description                                                                                        |
-|---------------------------------------------|---------------|----------|---------|----------------------------------------------------------------------------------------------------| 
-| `bigQuery.projectId`                        | string        | yes      |         | Google Cloud Project ID                                                                            |
-| `bigQuery.datasetId`                        | string        | yes      |         | BigQuery Dataset ID                                                                                |
-| `bigQuery.tableId`                          | string        | yes      |         | BigQuery Table ID                                                                                  |
-| `bigQuery.credentialsFile`                  | string        | yes      |         | Path to Google Cloud service account JSON credentials file                                         |
-| `bigQuery.bulk.maxBatchSize`                | int           | no       | 500     | Maximum number of rows to insert in a single batch operation                                       |
-| `bigQuery.bulk.maxBufferSize`               | int           | no       | 25000    | Maximum buffer size before triggering a flush                                                      |
-| `bigQuery.bulk.bufferFlushTickerDuration`   | time.Duration | no       | 2m     | Time interval for automatic buffer flush                                                           |
-| `bigQuery.bulk.queryExecuteTickerDuration`  | time.Duration | no       | 10m     | Time interval for automatic query execution                                                        |
-| `bigQuery.bulk.queryExecuteThresholdCount`  | int           | no       | 250000   | Number of accumulated records that triggers query execution                                        |
-
-## Contributing
-
-Go DCP BigQuery is always open for direct contributions. For more information please check
-our [Contribution Guideline document](./CONTRIBUTING.md).
-
-## License
-
-Released under the [MIT License](LICENSE).
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Released under the MIT License.

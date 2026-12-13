@@ -1,0 +1,30 @@
+services:
+  couchbase:
+    build:
+      context: test/couchbase
+    ports:
+      - "8091:8091"
+      - "11210:11210"
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/cb-ready && curl -sf -u user:password http://127.0.0.1:8091/pools/default/buckets/dcp-test > /dev/null"]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+      start_period: 15s
+
+  bigquery-emulator:
+    image: ghcr.io/goccy/bigquery-emulator@sha256:f4e428d265a93dc5ce36c294e1c584c7c9b384117d47ab8ddbb63d8d50b7f393
+    command:
+      - "--project=dcp-test-project"
+      - "--dataset=dcp_test"
+      - "--port=9050"
+      - "--grpc-port=9060"
+    ports:
+      - "9050:9050"
+      - "9060:9060"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9050 && printf 'GET /bigquery/v2/projects/dcp-test-project/datasets/dcp_test HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q '200 OK'"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 2s
