@@ -13,7 +13,7 @@ require (
 	cloud.google.com/go/bigquery v1.86.5 // indirect
 	cloud.google.com/go/compute/metadata v0.10.0 // indirect
 	cloud.google.com/go/iam v1.15.1 // indirect
-	github.com/Trendyol/go-dcp v1.4.4 // indirect
+	github.com/Trendyol/go-dcp v1.4.5 // indirect
 	github.com/ansrivas/fiberprometheus/v2 v2.18.0 // indirect
 	github.com/apache/arrow-go/v18 v18.9.0 // indirect
 	github.com/asaskevich/EventBus v0.0.0-20200907212545-49d423059eef // indirect
