@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	cloud.google.com/go/bigquery v1.86.5
-	github.com/Trendyol/go-dcp v1.4.4
+	github.com/Trendyol/go-dcp v1.4.5
 	github.com/couchbase/gocbcore/v10 v10.10.1
 	github.com/google/uuid v1.6.0
 	github.com/prometheus/client_golang v1.25.0
